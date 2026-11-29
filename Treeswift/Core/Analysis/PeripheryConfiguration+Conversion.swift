@@ -196,11 +196,17 @@ extension PeripheryConfiguration {
 		config.reportInclude = reportInclude
 
 		// Build Settings
+		// The sandboxing setting and -destination are xcodebuild-only; `swift build` rejects them.
 		var effectiveBuildArguments = buildArguments
-		if !enableUserScriptSandboxing {
+		if projectType == .xcode, !enableUserScriptSandboxing {
 			effectiveBuildArguments.append("ENABLE_USER_SCRIPT_SANDBOXING=NO")
 		}
-		if let destination {
+		// SwiftPM's swiftbuild backend (default since Swift 6.4) skips indexing unless asked;
+		// with it, the index lands at .build/debug/index/store where Periphery looks.
+		if projectType == .swiftPackage, !effectiveBuildArguments.contains(where: { $0.hasSuffix("index-store") }) {
+			effectiveBuildArguments.append("--enable-index-store")
+		}
+		if projectType == .xcode, let destination {
 			config.buildArguments = ["-destination", destination] + effectiveBuildArguments
 		} else {
 			config.buildArguments = effectiveBuildArguments
