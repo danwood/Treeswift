@@ -289,6 +289,12 @@ final class Dumper: Sendable {
 		from declarations: [Declaration],
 		sourceGraph: SourceGraph
 	) -> [Declaration: [String: Relation]] {
+		// Indexed once; filtering allDeclarations per extension reference is quadratic on large projects.
+		let nonExtensionDeclarationsByName = Dictionary(
+			grouping: sourceGraph.allDeclarations.filter { !$0.kind.isExtensionKind },
+			by: \.name
+		)
+
 		func findRelevantReferencingType(
 			ref: Reference,
 			declaration: Declaration,
@@ -330,9 +336,7 @@ final class Dumper: Sendable {
 					} else {
 						// Try to find the extended type and add it to referencers instead
 						let extendedTypeName = referencingType.name
-						let extendedTypeDeclarations = sourceGraph.allDeclarations.filter { decl in
-							decl.name == extendedTypeName && !decl.kind.isExtensionKind
-						}
+						let extendedTypeDeclarations = nonExtensionDeclarationsByName[extendedTypeName] ?? []
 						for extDecl in extendedTypeDeclarations {
 							let relationshipType = getRelationshipType(
 								sourceGraph: sourceGraph,
@@ -360,6 +364,20 @@ final class Dumper: Sendable {
 				typeToReferencers[declaration] = buildReferencers(for: declaration, in: sourceGraph)
 			}
 		}
+	}
+
+	/// Inverts typeToReferencers into ParentName → children, so buildDeclarationNode looks up
+	/// a node's children directly instead of scanning every entry (quadratic on large projects).
+	private nonisolated func childrenByParentName(
+		_ typeToReferencers: [Declaration: [String: Relation]]
+	) -> [String: [Declaration]] {
+		var index: [String: [Declaration]] = [:]
+		for (child, parents) in typeToReferencers {
+			for parentName in parents.keys {
+				index[parentName, default: []].append(child)
+			}
+		}
+		return index
 	}
 
 	/// Finds types shared by multiple referencers without a common ancestor.
@@ -832,6 +850,7 @@ final class Dumper: Sendable {
 				rootDeclaration,
 				relationToParent: relationToParent,
 				typeToReferencers: typeToReferencers,
+				childIndex: childrenByParentName(typeToReferencers),
 				viewsOnly: false,
 				sharedTypes: sharedTypes,
 				parentSourceFile: parentSourceFile,
@@ -949,6 +968,7 @@ final class Dumper: Sendable {
 						}
 					}
 
+					let childIndex = childrenByParentName(augmentedMapping)
 					for funcDecl in extensionFunctions {
 						let isViewModifierEmbedder = isViewModifierEmbeddingFunction(funcDecl, sourceGraph: sourceGraph)
 						let originalName = funcDecl.name.isEmpty ? "unnamed" : funcDecl.name
@@ -959,6 +979,7 @@ final class Dumper: Sendable {
 							funcDecl,
 							relationToParent: nil,
 							typeToReferencers: augmentedMapping,
+							childIndex: childIndex,
 							viewsOnly: false,
 							parentSourceFile: nil,
 							visited: &visited,
@@ -995,6 +1016,10 @@ final class Dumper: Sendable {
 		projectRootPath: String?
 	) -> SectionNode {
 		var children: [CategoriesNode] = []
+		let childIndex = childrenByParentName(typeToReferencers)
+		// Other shared types already have their own entry in this section; nesting them under
+		// every referencer duplicated whole subtrees (millions of nodes on large projects).
+		let sharedTypeSet = Set(sharedTypes)
 
 		for sharedType in sharedTypes.sorted(by: { $0.name < $1.name }) {
 			var localVisited = Set<Declaration>()
@@ -1004,7 +1029,9 @@ final class Dumper: Sendable {
 				sharedType,
 				relationToParent: nil,
 				typeToReferencers: typeToReferencers,
+				childIndex: childIndex,
 				viewsOnly: false,
+				sharedTypes: sharedTypeSet,
 				parentSourceFile: nil,
 				visited: &localVisited,
 				displayedTypes: &localDisplayed,
@@ -1119,6 +1146,7 @@ final class Dumper: Sendable {
 		_ declaration: Declaration,
 		relationToParent: RelationshipType?,
 		typeToReferencers: [Declaration: [String: Relation]],
+		childIndex: [String: [Declaration]],
 		viewsOnly: Bool,
 		sharedTypes: Set<Declaration> = [],
 		parentSourceFile: SourceFile?,
@@ -1150,11 +1178,11 @@ final class Dumper: Sendable {
 		// Look through the typeToReferencers map to find declarations that list this declaration
 		// as their parent: [Child: [ParentName: Relation]]
 		// Shared types are excluded so they appear in the shared types section instead.
-		let children: [Declaration] = typeToReferencers.compactMap { childDeclaration, parentToRelation -> (
+		let children: [Declaration] = (childIndex[declaration.name] ?? []).compactMap { childDeclaration -> (
 			Declaration,
 			Location
 		)? in
-			if let relation = parentToRelation[declaration.name] {
+			if let relation = typeToReferencers[childDeclaration]?[declaration.name] {
 				if !displayedTypes.contains(childDeclaration), !sharedTypes.contains(childDeclaration) {
 					return (childDeclaration, relation.location)
 				}
@@ -1194,6 +1222,7 @@ final class Dumper: Sendable {
 						child,
 						relationToParent: relation.relationType,
 						typeToReferencers: typeToReferencers,
+						childIndex: childIndex,
 						viewsOnly: viewsOnly,
 						sharedTypes: sharedTypes,
 						parentSourceFile: declaration.location.file,

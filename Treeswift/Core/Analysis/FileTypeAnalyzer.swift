@@ -37,8 +37,12 @@ final class FileTypeAnalyzer: Sendable {
 	nonisolated func enrichFilesWithTypeInfo(
 		fileNodes: [FileBrowserNode],
 		sourceGraph: SourceGraph,
-		scanResults: [ScanResult]
+		scanResults: [ScanResult],
+		declarationsByPath: [String: [Declaration]]? = nil
 	) async -> [FileBrowserNode] {
+		// Group declarations by file once; filtering allDeclarations per file is quadratic on large projects.
+		let declarationsByPath = declarationsByPath
+			?? Dictionary(grouping: sourceGraph.allDeclarations, by: { $0.location.file.path.string })
 		// Build warning cache once for all files to enable O(1) warning lookups.
 		// This is a critical performance optimization - without it, checking warnings
 		// for each symbol would require linear search through all scanResults.
@@ -66,7 +70,7 @@ final class FileTypeAnalyzer: Sendable {
 				group.addTask {
 					let typeInfos = await self.analyzeFile(
 						path: item.path,
-						sourceGraph: sourceGraph,
+						fileDeclarations: declarationsByPath[item.path] ?? [],
 						warningCache: warningCache
 					)
 					return (item.index, typeInfos)
@@ -92,7 +96,8 @@ final class FileTypeAnalyzer: Sendable {
 				let enrichedChildren = await enrichFilesWithTypeInfo(
 					fileNodes: dir.children,
 					sourceGraph: sourceGraph,
-					scanResults: scanResults
+					scanResults: scanResults,
+					declarationsByPath: declarationsByPath
 				)
 				dir.children = enrichedChildren
 				enrichedNodes[idx] = .directory(dir)
@@ -104,11 +109,9 @@ final class FileTypeAnalyzer: Sendable {
 
 	private nonisolated func analyzeFile(
 		path: String,
-		sourceGraph: SourceGraph,
+		fileDeclarations: [Declaration],
 		warningCache: [TypeWarningKey: TypeWarningStatus]
 	) async -> [FileTypeInfo] {
-		let allDeclarations = sourceGraph.allDeclarations
-
 		// All top-level symbol kinds we track - includes types, typealiases, free functions,
 		// global variables, operators, precedence groups, and macros.
 		let topLevelSymbolKinds: Set<Declaration.Kind> = [
@@ -131,9 +134,6 @@ final class FileTypeAnalyzer: Sendable {
 			.precedenceGroup,
 			.macro
 		]
-
-		let targetPath = path
-		let fileDeclarations = allDeclarations.filter { $0.location.file.path.string == targetPath }
 
 		// Filter for top-level symbols that are accessible across files.
 		// We exclude private/fileprivate (file/scope-scoped) but include everything else
