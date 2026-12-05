@@ -103,7 +103,9 @@ private final class GUIShell: Shell {
 			"/Library/Developer/CommandLineTools/usr/bin"
 		]
 
-		for additionalPath in additionalPaths {
+		// Prepended in reverse, so the list's order is PATH's order: /usr/bin's xcrun shim (the
+		// xcode-select'd Xcode) wins over a stale Command Line Tools swift, which Periphery rejects.
+		for additionalPath in additionalPaths.reversed() {
 			if !path.contains(additionalPath) {
 				path = path.isEmpty ? additionalPath : "\(additionalPath):\(path)"
 			}
